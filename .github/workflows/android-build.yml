@@ -7,8 +7,9 @@ on:
       - main
       - master
     paths:
-      - "*.zip"
-      - ".github/workflows/**"
+      - '*.zip'
+      - '*.ZIP'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
@@ -35,31 +36,34 @@ jobs:
           set -euo pipefail
           ROOT="$GITHUB_WORKSPACE"
           EXTRACT="$RUNNER_TEMP/hajira-source"
-          mkdir -p "$EXTRACT"
+          BUILD_DIR="$RUNNER_TEMP/hajira-project"
+          mkdir -p "$EXTRACT" "$BUILD_DIR"
 
           if [[ -f "$ROOT/settings.gradle.kts" || -f "$ROOT/settings.gradle" ]]; then
             PROJECT="$ROOT"
           else
-            shopt -s nullglob
-            zips=( "$ROOT"/*.zip "$ROOT"/*.ZIP )
+            shopt -s nullglob nocaseglob
+            zips=( "$ROOT"/*.zip )
 
             if [[ "${#zips[@]}" -ne 1 ]]; then
-              echo "::error::Place exactly one source ZIP in repository root."
-              echo "Found ${#zips[@]} ZIP files."
+              echo "::error::Repository root must contain exactly one source ZIP, or an extracted Gradle project. Found ${#zips[@]} ZIP files."
+              printf '%s\n' "${zips[@]}"
               exit 1
             fi
 
-            echo "Using ZIP: $(basename "${zips[0]}")"
+            echo "Using source ZIP: $(basename "${zips[0]}")"
             unzip -q "${zips[0]}" -d "$EXTRACT"
 
             mapfile -t settings_files < <(
               find "$EXTRACT" -type f \
                 \( -name settings.gradle -o -name settings.gradle.kts \) \
-                -not -path '*/.gradle/*' -print
+                -not -path '*/.gradle/*' \
+                -not -path '*/build/*' -print
             )
 
             if [[ "${#settings_files[@]}" -ne 1 ]]; then
-              echo "::error::Expected exactly one Gradle settings file."
+              echo "::error::Expected exactly one Gradle settings file in source ZIP; found ${#settings_files[@]}."
+              printf '%s\n' "${settings_files[@]}"
               exit 1
             fi
 
@@ -67,47 +71,47 @@ jobs:
           fi
 
           if [[ ! -d "$PROJECT/app" || ! -f "$PROJECT/app/build.gradle.kts" ]]; then
-            echo "::error::Android app module not found."
+            echo "::error::Android app module not found; expected app/build.gradle.kts."
             exit 1
           fi
 
-          BUILD_DIR="$RUNNER_TEMP/hajira-project"
-          mkdir -p "$BUILD_DIR"
-          cp -a "$PROJECT/." "$BUILD_DIR/"
+          if [[ ! -f "$PROJECT/app/src/main/AndroidManifest.xml" ]]; then
+            echo "::error::AndroidManifest.xml is missing from app/src/main/."
+            exit 1
+          fi
 
+          cp -a "$PROJECT/." "$BUILD_DIR/"
           echo "project_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
-          echo "Resolved project: $PROJECT"
+          echo "Resolved Android project: $PROJECT"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
-          cache: gradle
+          java-version: '17'
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: '8.9'
+          cache-disabled: true
 
       - name: Validate Android project
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-
           test -f settings.gradle.kts || test -f settings.gradle
+          test -f build.gradle.kts || test -f build.gradle
+          test -f app/build.gradle.kts || test -f app/build.gradle
           test -f app/src/main/AndroidManifest.xml
-          test -f app/build.gradle.kts
+          echo 'Android project structure validation passed.'
 
-          echo "Android project validation passed."
-
-      - name: Run Unit Tests
+      - name: Run unit tests
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-
           if [[ -f ./gradlew ]]; then
             chmod +x ./gradlew
             ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
@@ -120,23 +124,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           if [[ -f ./gradlew ]]; then
             ./gradlew --no-daemon --stacktrace clean :app:assembleDebug
           else
             gradle --no-daemon --stacktrace clean :app:assembleDebug
           fi
 
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-
+          APK='app/build/outputs/apk/debug/app-debug.apk'
           if [[ ! -s "$APK" ]]; then
-            echo "::error::APK file was not generated."
+            echo '::error::Gradle finished but the expected Debug APK was not generated.'
+            find app/build/outputs -maxdepth 5 -type f -print 2>/dev/null || true
             exit 1
           fi
+          echo "APK created: $APK"
 
-          echo "APK successfully created."
-
-      - name: Upload APK Artifact
+      - name: Upload Debug APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
