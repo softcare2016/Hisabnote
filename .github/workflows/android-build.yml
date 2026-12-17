@@ -16,165 +16,176 @@ concurrency:
 
 jobs:
   build:
-    name: Extract ZIP and Build Android APK
+    name: Extract ZIP and Build APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
     steps:
-      # 1. Download repository contents
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Find ANY ZIP file and extract automatically
-      - name: Automatically Find and Extract ZIP
+      # Automatically locate any named ZIP and extract it
+      - name: Find and Extract Source ZIP
         id: extract
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
-          EXTRACT_DIR="$RUNNER_TEMP/gari-hisab-extracted"
+          EXTRACT_DIR="$RUNNER_TEMP/gari-hisab-source"
 
           mkdir -p "$EXTRACT_DIR"
 
-          echo "Searching for source ZIP files..."
-
           mapfile -t ZIP_FILES < <(
-            find "$ROOT" \
-              -type f \
-              \( -iname "*.zip" \) \
+            find "$ROOT" -type f -iname "*.zip" \
               -not -path "*/.git/*" \
-              -not -path "*/.github/*" \
-              -print
+              -not -path "*/.github/*"
           )
 
-          if [ "${#ZIP_FILES[@]}" -eq 0 ]; then
-            echo "::error::No ZIP file found. Upload your Android source ZIP to the repository."
-            exit 1
-          fi
-
-          if [ "${#ZIP_FILES[@]}" -gt 1 ]; then
-            echo "::error::More than one ZIP file found. Keep only one source ZIP in the repository."
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "::error::Exactly one source ZIP is required. Found ${#ZIP_FILES[@]}."
             printf '%s\n' "${ZIP_FILES[@]}"
             exit 1
           fi
 
-          ZIP="${ZIP_FILES[0]}"
+          SOURCE_ZIP="${ZIP_FILES[0]}"
 
-          echo "Found source ZIP:"
-          echo "$(basename "$ZIP")"
+          echo "Source ZIP: $(basename "$SOURCE_ZIP")"
 
-          echo "Extracting source ZIP..."
+          unzip -q "$SOURCE_ZIP" -d "$EXTRACT_DIR"
 
-          unzip -q "$ZIP" -d "$EXTRACT_DIR"
-
-          echo "ZIP extraction completed."
-
-          # Find Android Gradle project automatically
-          mapfile -t SETTINGS_FILES < <(
-            find "$EXTRACT_DIR" \
-              -type f \
+          mapfile -t SETTINGS < <(
+            find "$EXTRACT_DIR" -type f \
               \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
-              -not -path "*/.gradle/*" \
-              -print
+              -not -path "*/.gradle/*"
           )
 
-          if [ "${#SETTINGS_FILES[@]}" -eq 0 ]; then
-            echo "::error::No Android Gradle project found inside ZIP."
+          if [ "${#SETTINGS[@]}" -ne 1 ]; then
+            echo "::error::Expected one Android Gradle project. Found ${#SETTINGS[@]}."
             exit 1
           fi
 
-          if [ "${#SETTINGS_FILES[@]}" -gt 1 ]; then
-            echo "::error::Multiple Gradle projects found. ZIP must contain one Android project."
-            printf '%s\n' "${SETTINGS_FILES[@]}"
-            exit 1
-          fi
+          PROJECT_DIR="$(dirname "${SETTINGS[0]}")"
 
-          PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
-
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
-             [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+          if [ ! -d "$PROJECT_DIR/app" ]; then
             echo "::error::Android app module not found."
             exit 1
           fi
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          echo "Android project detected successfully:"
-          echo "$PROJECT_DIR"
+          echo "ZIP extraction and project detection successful."
 
-      # 3. Install Java
+      # Java 17
       - name: Set Up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      # 4. Install Android SDK
-      - name: Set Up Android SDK
-        uses: android-actions/setup-android@v3
-
-      # 5. Install NDK and CMake for llama.cpp
-      - name: Install Android NDK and CMake
+      # Use runner's Android SDK directly.
+      # Do not use setup-android action: its obsolete 'tools'
+      # package lookup caused the previous failure.
+      - name: Configure Android SDK
         shell: bash
         run: |
           set -euo pipefail
 
-          sdkmanager --install \
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -d "$SDK" ]; then
+            echo "::error::Android SDK directory not found: $SDK"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null | sort | tail -n 1)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found in Android SDK."
+            exit 1
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+
+      # Install only valid SDK packages
+      - name: Install Android SDK Components
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
 
-      # 6. Configure Gradle
-      - name: Set Up Gradle
+      # This project ZIP has no Gradle Wrapper.
+      # Install Gradle 8.9 directly.
+      - name: Set Up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
 
-      # 7. Build Android project
-      - name: Build Debug APK
+      # Verify source configuration
+      - name: Validate Android Project
         working-directory: ${{ steps.extract.outputs.project_dir }}
         shell: bash
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
         run: |
           set -euo pipefail
 
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            GRADLE="./gradlew"
-          else
-            echo "::error::Gradle wrapper missing from source ZIP."
-            exit 1
-          fi
+          test -f app/src/main/AndroidManifest.xml
+          test -f app/build.gradle.kts || test -f app/build.gradle
+          test -f app/src/main/cpp/CMakeLists.txt
+
+          echo "Android project validation successful."
+
+      # Build APK including llama.cpp native code
+      - name: Build Debug APK
+        working-directory: ${{ steps.extract.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
 
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
 
-          echo "Starting Android build..."
-
-          "$GRADLE" --no-daemon --stacktrace \
-            :app:assembleDebug
-
-          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-
-          if [ ! -s "$APK_PATH" ]; then
-            echo "::error::APK was not generated."
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::Required Android NDK not installed."
             exit 1
           fi
 
-          echo "APK build completed successfully."
+          gradle --version
 
-      # 8. Upload APK automatically
-      - name: Upload Generated APK
+          gradle --no-daemon --stacktrace \
+            clean :app:assembleDebug
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK file was not generated."
+            exit 1
+          fi
+
+          echo "APK successfully generated."
+
+      # Upload APK
+      - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: Gari-Hisab-v1.17.1-Android-APK
+          name: Gari-Hisab-v1.17.1-Offline-LLM-APK
           path: ${{ steps.extract.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
-      # 9. Upload build reports if build fails
+      # Keep reports even if build fails
       - name: Upload Build Reports
         if: always()
         uses: actions/upload-artifact@v4
