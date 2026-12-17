@@ -9,12 +9,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: gari-hisab-build-${{ github.ref }}
+  group: gari-hisab-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Find ZIP, Extract and Build APK
+    name: Extract ZIP and Build APK
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -22,12 +22,12 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Confirm Workflow Started
+      - name: Workflow Startup Check
         run: |
           echo "GARI HISAB BUILD STARTED"
-          echo "GitHub Actions is running successfully."
+          echo "Commit: $GITHUB_SHA"
 
-      - name: Find and Extract ZIP
+      - name: Find and Extract Project ZIP
         id: source
         shell: bash
         run: |
@@ -40,14 +40,14 @@ jobs:
 
           mapfile -t ZIPS < <(
             find "$ROOT" -maxdepth 1 -type f \
-              -iname '*.zip' \
-              -not -path '*/.git/*' | sort
+              -iname '*.zip' | sort
           )
 
+          echo "ZIP files found: ${#ZIPS[@]}"
+
           if [[ ${#ZIPS[@]} -ne 1 ]]; then
-            echo "::error::Exactly ONE ZIP file must exist in repository root."
-            echo "Found: ${#ZIPS[@]}"
-            printf '%s\n' "${ZIPS[@]:-none}"
+            echo "::error::Keep exactly ONE project ZIP in repository root."
+            printf '%s\n' "${ZIPS[@]:-No ZIP found}"
             exit 1
           fi
 
@@ -74,21 +74,22 @@ jobs:
           PROJECT="$(dirname "${SETTINGS[0]}")"
 
           if [[ ! -f "$PROJECT/app/src/main/AndroidManifest.xml" ]]; then
-            echo "::error::AndroidManifest.xml not found."
+            echo "::error::AndroidManifest.xml missing."
             exit 1
           fi
 
           if [[ ! -f "$PROJECT/app/build.gradle" && \
                 ! -f "$PROJECT/app/build.gradle.kts" ]]; then
-            echo "::error::Android app module not found."
+            echo "::error::Android app module missing."
             exit 1
           fi
 
           echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
 
-          echo "Android project detected successfully."
+          echo "Project detected successfully:"
+          echo "$PROJECT"
 
-      - name: Detect Gradle and NDK
+      - name: Detect Gradle and NDK Versions
         id: versions
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
@@ -140,26 +141,50 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set Up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK, NDK and CMake
+      - name: Locate Android SDK
         shell: bash
         run: |
           set -euo pipefail
 
-          NDK='${{ steps.versions.outputs.ndk_version }}'
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
 
-          yes | sdkmanager --licenses >/dev/null || true
+          if [[ ! -d "$SDK" ]]; then
+            echo "::error::Android SDK directory not found: $SDK"
+            exit 1
+          fi
 
-          sdkmanager \
+          SDKMANAGER=$(
+            find "$SDK/cmdline-tools" -type f \
+              -name sdkmanager 2>/dev/null | sort | tail -1
+          )
+
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager not found."
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+
+          echo "Android SDK: $SDK"
+          echo "SDK Manager: $SDKMANAGER"
+
+      - name: Install Android SDK Components
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "cmake;3.22.1" \
-            "ndk;$NDK"
+            "ndk;${{ steps.versions.outputs.ndk_version }}"
 
-          echo "Android SDK components installed."
+          echo "Android SDK installation completed."
 
       - name: Set Up Gradle
         if: steps.versions.outputs.wrapper != 'true'
@@ -192,14 +217,9 @@ jobs:
 
       - name: Verify APK
         working-directory: ${{ steps.source.outputs.project_dir }}
-        shell: bash
         run: |
           set -euo pipefail
-
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-
-          unzip -tq "$APK"
-
+          unzip -tq app/build/outputs/apk/debug/app-debug.apk
           echo "APK verification successful."
 
       - name: Upload APK Artifact
@@ -210,7 +230,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Build Logs
+      - name: Upload Build Diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -220,4 +240,3 @@ jobs:
             ${{ steps.source.outputs.project_dir }}/app/.cxx/**/*.log
           if-no-files-found: ignore
           retention-days: 7
-          
