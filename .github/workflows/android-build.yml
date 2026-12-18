@@ -1,4 +1,3 @@
-
 name: Gari Hisab - Build APK from Any ZIP
 
 on:
@@ -31,13 +30,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           ROOT="$GITHUB_WORKSPACE"
           EXTRACT="$RUNNER_TEMP/gari-hisab-source"
+
           mkdir -p "$EXTRACT"
 
           mapfile -t ZIPS < <(
-            find "$ROOT" -maxdepth 1 -type f \
-              -iname '*.zip' -printf '%p\n' | sort
+            find "$ROOT" -maxdepth 1 -type f -iname '*.zip' -printf '%p\n' | sort
           )
 
           if [[ ${#ZIPS[@]} -eq 0 ]]; then
@@ -58,7 +58,7 @@ jobs:
             if [[ ${#CHANGED[@]} -eq 1 ]]; then
               SOURCE_ZIP="${CHANGED[0]}"
             else
-              echo "::error::Multiple ZIP files found."
+              echo "::error::Multiple ZIP files found. Keep only one ZIP in repository root."
               printf 'Found: %s\n' "${ZIPS[@]}"
               exit 1
             fi
@@ -66,7 +66,7 @@ jobs:
             SOURCE_ZIP="${ZIPS[0]}"
           fi
 
-          echo "Selected source: $(basename "$SOURCE_ZIP")"
+          echo "Selected ZIP: $(basename "$SOURCE_ZIP")"
 
           unzip -tq "$SOURCE_ZIP"
           unzip -q "$SOURCE_ZIP" -d "$EXTRACT"
@@ -115,6 +115,10 @@ jobs:
           echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
           echo "module_task=$MODULE_TASK" >> "$GITHUB_OUTPUT"
 
+          echo "Project: $PROJECT_DIR"
+          echo "App module: $MODULE_REL"
+          echo "Build task: $MODULE_TASK"
+
       - name: Detect build tool versions
         id: versions
         working-directory: ${{ steps.source.outputs.project_dir }}
@@ -124,43 +128,64 @@ jobs:
 
           if [[ -f gradle/wrapper/gradle-wrapper.properties &&
                 -f gradle/wrapper/gradle-wrapper.jar ]]; then
+
             echo 'use_wrapper=true' >> "$GITHUB_OUTPUT"
+
           else
-            AGP="$(grep -RhoE \
+
+            AGP="$(
+              grep -RhoE \
               'com\.android\.application[^0-9]{0,50}[0-9]+\.[0-9]+(\.[0-9]+)?' \
-              --include='*.gradle' --include='*.gradle.kts' . |
+              --include='*.gradle' \
+              --include='*.gradle.kts' . |
               head -1 |
-              grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' || true)"
+              grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' || true
+            )"
 
             [[ -n "$AGP" ]] || AGP='8.7.3'
 
             case "$(cut -d. -f1-2 <<< "$AGP")" in
-              8.4|8.5|8.6) GV=8.7;;
-              8.7) GV=8.9;;
-              8.8) GV=8.10.2;;
-              8.9|8.10) GV=8.11.1;;
-              8.11|8.12|8.13) GV=8.13;;
-              *) GV=8.9;;
+              8.4|8.5|8.6) GV=8.7 ;;
+              8.7) GV=8.9 ;;
+              8.8) GV=8.10.2 ;;
+              8.9|8.10) GV=8.11.1 ;;
+              8.11|8.12|8.13) GV=8.13 ;;
+              *) GV=8.9 ;;
             esac
 
             echo 'use_wrapper=false' >> "$GITHUB_OUTPUT"
             echo "gradle_version=$GV" >> "$GITHUB_OUTPUT"
+
+            echo "Detected AGP: $AGP"
+            echo "Gradle version: $GV"
           fi
 
-          NDK="$(grep -RhoE \
+          NDK="$(
+            grep -RhoE \
             'ndkVersion[[:space:]]*=[[:space:]]*"[0-9.]+' \
-            --include='*.gradle' --include='*.gradle.kts' . |
-            head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+            --include='*.gradle' \
+            --include='*.gradle.kts' . |
+            head -1 |
+            grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true
+          )"
 
-          CMAKE="$(grep -RhoE \
+          CMAKE="$(
+            grep -RhoE \
             'cmake[[:space:]]*\{[^}]*version[[:space:]]*=[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+' \
-            --include='*.gradle' --include='*.gradle.kts' . |
-            head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+            --include='*.gradle' \
+            --include='*.gradle.kts' . |
+            head -1 |
+            grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true
+          )"
 
-          COMPILE_SDK="$(grep -RhoE \
+          COMPILE_SDK="$(
+            grep -RhoE \
             'compileSdk[[:space:]]*=[[:space:]]*[0-9]+' \
-            --include='*.gradle' --include='*.gradle.kts' . |
-            head -1 | grep -oE '[0-9]+' || true)"
+            --include='*.gradle' \
+            --include='*.gradle.kts' . |
+            head -1 |
+            grep -oE '[0-9]+' || true
+          )"
 
           echo "ndk_version=${NDK:-27.2.12479018}" >> "$GITHUB_OUTPUT"
           echo "cmake_version=${CMAKE:-3.22.1}" >> "$GITHUB_OUTPUT"
@@ -179,10 +204,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           yes | sdkmanager --licenses >/dev/null || true
 
           sdkmanager \
-            'platform-tools' \
+            "platform-tools" \
             "platforms;android-${{ steps.versions.outputs.compile_sdk }}" \
             "build-tools;${{ steps.versions.outputs.compile_sdk }}.0.0" \
             "ndk;${{ steps.versions.outputs.ndk_version }}" \
@@ -240,22 +266,22 @@ jobs:
 
           APK_DIR='${{ steps.source.outputs.app_dir }}/build/outputs/apk/debug'
 
-          APK="$(find "$APK_DIR" -maxdepth 1 -type f \
-            -name '*.apk' -size +0c | sort | head -1)"
+          APK="$(
+            find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -size +0c |
+            sort | head -1
+          )"
 
           unzip -tq "$APK"
 
-          unzip -l "$APK" |
-            grep -q 'lib/arm64-v8a/libgari_llama.so' || {
-              echo '::error::libgari_llama.so missing from APK'
-              exit 1
-            }
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libgari_llama.so' || {
+            echo '::error::libgari_llama.so missing from APK'
+            exit 1
+          }
 
-          unzip -l "$APK" |
-            grep -q 'lib/arm64-v8a/libsherpa-onnx-jni.so' || {
-              echo '::error::libsherpa-onnx-jni.so missing from APK'
-              exit 1
-            }
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libsherpa-onnx-jni.so' || {
+            echo '::error::libsherpa-onnx-jni.so missing from APK'
+            exit 1
+          }
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
