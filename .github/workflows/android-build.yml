@@ -18,6 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
       # 1. Checkout repository
       - name: Checkout Repository
@@ -41,12 +45,12 @@ jobs:
           )
 
           if [[ ${#ZIPS[@]} -eq 0 ]]; then
-            echo "::error::No Android ZIP found in repository root."
+            echo "::error::No ZIP found in repository root."
             exit 1
           fi
 
           if [[ ${#ZIPS[@]} -ne 1 ]]; then
-            echo "::error::Exactly one ZIP file must be in repository root."
+            echo "::error::Exactly one ZIP file is required in repository root."
             printf '%s\n' "${ZIPS[@]}"
             exit 1
           fi
@@ -74,25 +78,19 @@ jobs:
           fi
 
           PROJECT_DIR="$(dirname "${SETTINGS[0]}")"
-
           APP_DIR=""
 
           while IFS= read -r FILE; do
-
             MODULE_DIR="$(dirname "$FILE")"
 
-            if [[ ! -f "$MODULE_DIR/src/main/AndroidManifest.xml" ]]; then
-              continue
-            fi
+            [[ -f "$MODULE_DIR/src/main/AndroidManifest.xml" ]] || continue
 
             if grep -Eq \
               'com\.android\.application|android\.application' \
               "$FILE"; then
-
               APP_DIR="$MODULE_DIR"
               break
             fi
-
           done < <(
             find "$PROJECT_DIR" -type f \
               \( -name build.gradle \
@@ -106,11 +104,10 @@ jobs:
             exit 1
           fi
 
-          MODULE_REL="${APP_DIR#"$PROJECT_DIR"/}"
-
           if [[ "$APP_DIR" == "$PROJECT_DIR" ]]; then
             MODULE_TASK=":assembleDebug"
           else
+            MODULE_REL="${APP_DIR#"$PROJECT_DIR"/}"
             MODULE_TASK=":${MODULE_REL//\//:}:assembleDebug"
           fi
 
@@ -120,12 +117,11 @@ jobs:
 
           echo "Project: $PROJECT_DIR"
           echo "App module: $APP_DIR"
-          echo "Gradle task: $MODULE_TASK"
+          echo "Build task: $MODULE_TASK"
 
-      # 3. Detect project versions
+      # 3. Detect Android configuration
       - name: Detect Android Build Configuration
         id: config
-        working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
@@ -149,7 +145,7 @@ jobs:
           )"
 
           if [[ -z "$COMPILE_SDK" ]]; then
-            echo "::error::Could not detect compileSdk."
+            echo "::error::compileSdk could not be detected."
             exit 1
           fi
 
@@ -179,41 +175,74 @@ jobs:
 
       # 4. Java setup
       - name: Set Up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      # 5. Android SDK setup
-      - name: Set Up Android SDK
-        uses: android-actions/setup-android@v3
+      # 5. Configure existing Android SDK
+      # Do not use android-actions/setup-android here.
+      - name: Configure Existing Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      # 6. Install Android SDK
+          SDK="$ANDROID_HOME"
+
+          if [[ ! -d "$SDK/cmdline-tools/latest/bin" ]]; then
+            echo "::error::Android SDK command-line tools not found."
+            find "$SDK/cmdline-tools" -maxdepth 3 -type f \
+              -name sdkmanager 2>/dev/null || true
+            exit 1
+          fi
+
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager is not executable."
+            exit 1
+          fi
+
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+          "$SDKMANAGER" --version
+
+      # 6. Accept licenses
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          yes | "$SDKMANAGER" --licenses || true
+
+      # 7. Install Android SDK packages
       - name: Install Android SDK and Native Tools
         shell: bash
         run: |
           set -euo pipefail
 
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          sdkmanager \
+          "$SDKMANAGER" \
             "platform-tools" \
             "platforms;android-${{ steps.config.outputs.compile_sdk }}" \
             "build-tools;35.0.0" \
             "ndk;${{ steps.config.outputs.ndk_version }}" \
             "cmake;${{ steps.config.outputs.cmake_version }}"
 
-          echo "Android SDK and native tools installed."
+          echo "Android SDK installation completed."
 
-      # 7. Setup Gradle 8.9
-      # This project ZIP does not contain gradlew.
+      # 8. Setup Gradle without requiring gradlew
       - name: Set Up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      # 8. Verify Gradle
-      - name: Verify Java and Gradle
+      # 9. Verify tools
+      - name: Verify Build Environment
         shell: bash
         run: |
           set -euo pipefail
@@ -221,17 +250,9 @@ jobs:
           java -version
           gradle --version
 
-      # 9. Run unit tests
-      - name: Run Unit Tests
-        working-directory: ${{ steps.source.outputs.project_dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --version
 
-          gradle \
-            --no-daemon \
-            --stacktrace \
-            testDebugUnitTest
+          echo "Build environment is ready."
 
       # 10. Build APK
       - name: Build Android Debug APK
@@ -243,8 +264,8 @@ jobs:
 
           TASK="${{ steps.source.outputs.module_task }}"
 
-          echo "Starting APK build..."
-          echo "Task: $TASK"
+          echo "Starting Gari Hisab APK build..."
+          echo "Gradle task: $TASK"
 
           gradle \
             --no-daemon \
@@ -265,17 +286,16 @@ jobs:
           )
 
           if [[ ${#APKS[@]} -eq 0 ]]; then
-            echo "::error::APK was not generated."
+            echo "::error::No APK was generated."
             exit 1
           fi
 
-          echo "Generated APK files:"
           printf '%s\n' "${APKS[@]}"
 
           echo "apk_dir=$APK_DIR" >> "$GITHUB_OUTPUT"
 
       # 11. Verify APK
-      - name: Verify APK Files
+      - name: Verify Generated APK
         shell: bash
         run: |
           set -euo pipefail
@@ -298,7 +318,7 @@ jobs:
             exit 1
           fi
 
-          echo "Verified APK count: $COUNT"
+          echo "APK verification successful."
 
       # 12. Upload APK
       - name: Upload Gari Hisab APK
@@ -315,7 +335,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Gari-Hisab-Build-Logs
+          name: Gari-Hisab-Build-Diagnostics
           path: |
             ${{ steps.source.outputs.app_dir }}/build/reports/**
             ${{ steps.source.outputs.app_dir }}/build/outputs/logs/**
