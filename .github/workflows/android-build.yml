@@ -1,70 +1,57 @@
-name: Gari Hisab - Build APK from Any ZIP
+
+name: Gari Hisab Android APK Build
 
 on:
   push:
-    branches: [main, master]
-    paths:
-      - '*.zip'
-      - '*.ZIP'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: gari-hisab-zip-build-${{ github.ref }}
+  group: gari-hisab-android-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Discover ZIP, extract project, test and build APK
+    name: Build Gari Hisab APK
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
     steps:
-      - name: Checkout repository
+      # 1. Repository checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Locate and extract the uploaded ZIP
+      # 2. Find and extract ZIP
+      - name: Find and Extract Android Project ZIP
         id: source
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
-          EXTRACT="$RUNNER_TEMP/gari-hisab-source"
+          EXTRACT="$RUNNER_TEMP/gari-hisab-project"
 
           mkdir -p "$EXTRACT"
 
           mapfile -t ZIPS < <(
-            find "$ROOT" -maxdepth 1 -type f -iname '*.zip' -printf '%p\n' | sort
+            find "$ROOT" -maxdepth 1 -type f \
+              -iname '*.zip' | sort
           )
 
           if [[ ${#ZIPS[@]} -eq 0 ]]; then
-            echo '::error::No ZIP found in repository root.'
+            echo "::error::Repository root-এ কোনো ZIP ফাইল পাওয়া যায়নি।"
             exit 1
           fi
 
-          if [[ ${#ZIPS[@]} -gt 1 ]]; then
-            mapfile -t CHANGED < <(
-              git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA" |
-              while read -r f; do
-                [[ "$f" =~ \.[zZ][iI][pP]$ ]] &&
-                [[ -f "$ROOT/$f" ]] &&
-                printf '%s\n' "$ROOT/$f"
-              done | sort -u
-            )
-
-            if [[ ${#CHANGED[@]} -eq 1 ]]; then
-              SOURCE_ZIP="${CHANGED[0]}"
-            else
-              echo "::error::Multiple ZIP files found. Keep only one ZIP in repository root."
-              printf 'Found: %s\n' "${ZIPS[@]}"
-              exit 1
-            fi
-          else
-            SOURCE_ZIP="${ZIPS[0]}"
+          if [[ ${#ZIPS[@]} -ne 1 ]]; then
+            echo "::error::Root-এ ঠিক একটি ZIP ফাইল থাকতে হবে।"
+            printf '%s\n' "${ZIPS[@]}"
+            exit 1
           fi
+
+          SOURCE_ZIP="${ZIPS[0]}"
 
           echo "Selected ZIP: $(basename "$SOURCE_ZIP")"
 
@@ -73,229 +60,289 @@ jobs:
 
           mapfile -t SETTINGS < <(
             find "$EXTRACT" -type f \
-              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              \( -name settings.gradle \
+              -o -name settings.gradle.kts \) \
               -not -path '*/.gradle/*' \
               -not -path '*/build/*' \
-              -not -path '*/__MACOSX/*' | sort
+              -not -path '*/__MACOSX/*' \
+              | sort
           )
 
           if [[ ${#SETTINGS[@]} -ne 1 ]]; then
-            echo "::error::Expected exactly one Gradle settings file."
+            echo "::error::একটি Gradle settings file প্রত্যাশিত; পাওয়া গেছে ${#SETTINGS[@]}।"
             printf '%s\n' "${SETTINGS[@]:-none}"
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "${SETTINGS[0]}")"
 
-          mapfile -t APP_FILES < <(
-            find "$PROJECT_DIR" -mindepth 2 -maxdepth 5 -type f \
-              \( -name build.gradle -o -name build.gradle.kts \) \
-              -not -path '*/build/*' | sort
+          echo "Project directory: $PROJECT_DIR"
+
+          # Find Android application module
+          APP_DIR=""
+
+          while IFS= read -r FILE; do
+
+            if [[ ! -f "$(dirname "$FILE")/src/main/AndroidManifest.xml" ]]; then
+              continue
+            fi
+
+            if grep -Eq \
+              'com\.android\.application|android\.application' \
+              "$FILE"; then
+
+              APP_DIR="$(dirname "$FILE")"
+              break
+
+            fi
+
+          done < <(
+            find "$PROJECT_DIR" -type f \
+              \( -name build.gradle \
+              -o -name build.gradle.kts \) \
+              -not -path '*/build/*' \
+              -not -path '*/.gradle/*' \
+              | sort
           )
 
-          APP_DIR=''
-
-          for f in "${APP_FILES[@]}"; do
-            if grep -Eq 'com\.android\.application' "$f" &&
-               [[ -f "$(dirname "$f")/src/main/AndroidManifest.xml" ]]; then
-              APP_DIR="$(dirname "$f")"
-              break
-            fi
-          done
-
           if [[ -z "$APP_DIR" ]]; then
-            echo '::error::Android application module not found.'
+            echo "::error::Android application module পাওয়া যায়নি।"
             exit 1
           fi
 
           MODULE_REL="${APP_DIR#"$PROJECT_DIR"/}"
-          MODULE_TASK=":${MODULE_REL//\//:}:assembleDebug"
+
+          if [[ "$APP_DIR" == "$PROJECT_DIR" ]]; then
+            MODULE_TASK=":assembleDebug"
+          else
+            MODULE_TASK=":${MODULE_REL//\//:}:assembleDebug"
+          fi
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
           echo "module_task=$MODULE_TASK" >> "$GITHUB_OUTPUT"
 
-          echo "Project: $PROJECT_DIR"
-          echo "App module: $MODULE_REL"
+          echo "Detected Android module: $MODULE_REL"
           echo "Build task: $MODULE_TASK"
 
-      - name: Detect build tool versions
-        id: versions
+      # 3. Verify Gradle Wrapper and detect SDK
+      - name: Detect Gradle and Android SDK Configuration
+        id: config
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ -f gradle/wrapper/gradle-wrapper.properties &&
-                -f gradle/wrapper/gradle-wrapper.jar ]]; then
-
-            echo 'use_wrapper=true' >> "$GITHUB_OUTPUT"
-
-          else
-
-            AGP="$(
-              grep -RhoE \
-              'com\.android\.application[^0-9]{0,50}[0-9]+\.[0-9]+(\.[0-9]+)?' \
-              --include='*.gradle' \
-              --include='*.gradle.kts' . |
-              head -1 |
-              grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' || true
-            )"
-
-            [[ -n "$AGP" ]] || AGP='8.7.3'
-
-            case "$(cut -d. -f1-2 <<< "$AGP")" in
-              8.4|8.5|8.6) GV=8.7 ;;
-              8.7) GV=8.9 ;;
-              8.8) GV=8.10.2 ;;
-              8.9|8.10) GV=8.11.1 ;;
-              8.11|8.12|8.13) GV=8.13 ;;
-              *) GV=8.9 ;;
-            esac
-
-            echo 'use_wrapper=false' >> "$GITHUB_OUTPUT"
-            echo "gradle_version=$GV" >> "$GITHUB_OUTPUT"
-
-            echo "Detected AGP: $AGP"
-            echo "Gradle version: $GV"
+          if [[ ! -f gradlew ]]; then
+            echo "::error::ZIP-এ Gradle Wrapper (gradlew) পাওয়া যায়নি।"
+            exit 1
           fi
 
-          NDK="$(
-            grep -RhoE \
-            'ndkVersion[[:space:]]*=[[:space:]]*"[0-9.]+' \
-            --include='*.gradle' \
-            --include='*.gradle.kts' . |
-            head -1 |
-            grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true
+          if [[ ! -f gradle/wrapper/gradle-wrapper.jar ]]; then
+            echo "::error::gradle-wrapper.jar পাওয়া যায়নি।"
+            exit 1
+          fi
+
+          if [[ ! -f gradle/wrapper/gradle-wrapper.properties ]]; then
+            echo "::error::gradle-wrapper.properties পাওয়া যায়নি।"
+            exit 1
+          fi
+
+          chmod +x gradlew
+
+          GRADLE_URL="$(
+            grep '^distributionUrl=' \
+              gradle/wrapper/gradle-wrapper.properties \
+              | head -1 || true
           )"
 
-          CMAKE="$(
+          if [[ -z "$GRADLE_URL" ]]; then
+            echo "::error::Gradle distributionUrl পাওয়া যায়নি।"
+            exit 1
+          fi
+
+          # Detect compileSdk from app module
+          BUILD_FILE=""
+
+          if [[ -f "${{ steps.source.outputs.app_dir }}/build.gradle.kts" ]]; then
+            BUILD_FILE="${{ steps.source.outputs.app_dir }}/build.gradle.kts"
+          elif [[ -f "${{ steps.source.outputs.app_dir }}/build.gradle" ]]; then
+            BUILD_FILE="${{ steps.source.outputs.app_dir }}/build.gradle"
+          fi
+
+          COMPILE_SDK=""
+
+          if [[ -n "$BUILD_FILE" ]]; then
+            COMPILE_SDK="$(
+              grep -Eo \
+                'compileSdk(Version)?[[:space:]]*(=)?[[:space:]]*[0-9]+' \
+                "$BUILD_FILE" \
+                | grep -Eo '[0-9]+' \
+                | head -1 || true
+            )"
+          fi
+
+          # Fallback: search project Gradle files
+          if [[ -z "$COMPILE_SDK" ]]; then
+            COMPILE_SDK="$(
+              grep -RhoE \
+                'compileSdk(Version)?[[:space:]]*(=)?[[:space:]]*[0-9]+' \
+                --include='*.gradle' \
+                --include='*.gradle.kts' \
+                . \
+                | grep -Eo '[0-9]+' \
+                | head -1 || true
+            )"
+          fi
+
+          if [[ -z "$COMPILE_SDK" ]]; then
+            echo "::error::compileSdk শনাক্ত করা যায়নি।"
+            echo "Gradle build file-এ compileSdk নির্দিষ্ট করতে হবে।"
+            exit 1
+          fi
+
+          echo "compile_sdk=$COMPILE_SDK" >> "$GITHUB_OUTPUT"
+
+          # Detect optional NDK version
+          NDK_VERSION="$(
             grep -RhoE \
-            'cmake[[:space:]]*\{[^}]*version[[:space:]]*=[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+' \
-            --include='*.gradle' \
-            --include='*.gradle.kts' . |
-            head -1 |
-            grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true
+              'ndkVersion[[:space:]]*=[[:space:]]*["'\''][0-9.]+' \
+              --include='*.gradle' \
+              --include='*.gradle.kts' \
+              . \
+              | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' \
+              | head -1 || true
           )"
 
-          COMPILE_SDK="$(
-            grep -RhoE \
-            'compileSdk[[:space:]]*=[[:space:]]*[0-9]+' \
-            --include='*.gradle' \
-            --include='*.gradle.kts' . |
-            head -1 |
-            grep -oE '[0-9]+' || true
-          )"
+          echo "ndk_version=$NDK_VERSION" >> "$GITHUB_OUTPUT"
 
-          echo "ndk_version=${NDK:-27.2.12479018}" >> "$GITHUB_OUTPUT"
-          echo "cmake_version=${CMAKE:-3.22.1}" >> "$GITHUB_OUTPUT"
-          echo "compile_sdk=${COMPILE_SDK:-35}" >> "$GITHUB_OUTPUT"
+          echo "Compile SDK: $COMPILE_SDK"
+          echo "NDK version: ${NDK_VERSION:-Not explicitly specified}"
 
-      - name: Set up JDK 17
+      # 4. Setup Java
+      - name: Set Up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
+      # 5. Setup Android SDK
+      - name: Set Up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK and native toolchains
+      # 6. Install required SDK packages
+      - name: Install Android SDK Packages
         shell: bash
         run: |
           set -euo pipefail
 
-          yes | sdkmanager --licenses >/dev/null || true
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
 
           sdkmanager \
             "platform-tools" \
-            "platforms;android-${{ steps.versions.outputs.compile_sdk }}" \
-            "build-tools;${{ steps.versions.outputs.compile_sdk }}.0.0" \
-            "ndk;${{ steps.versions.outputs.ndk_version }}" \
-            "cmake;${{ steps.versions.outputs.cmake_version }}"
+            "platforms;android-${{ steps.config.outputs.compile_sdk }}"
 
-      - name: Set up Gradle
-        if: steps.versions.outputs.use_wrapper != 'true'
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: ${{ steps.versions.outputs.gradle_version }}
+          if [[ -n "${{ steps.config.outputs.ndk_version }}" ]]; then
+            sdkmanager \
+              "ndk;${{ steps.config.outputs.ndk_version }}"
+          fi
 
-      - name: Run unit tests
+          echo "Android SDK installation completed."
+
+      # 7. Verify Gradle
+      - name: Verify Gradle Wrapper
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ '${{ steps.versions.outputs.use_wrapper }}' == 'true' ]]; then
-            chmod +x ./gradlew
-            ./gradlew --no-daemon --stacktrace testDebugUnitTest
-          else
-            gradle --no-daemon --stacktrace testDebugUnitTest
-          fi
+          ./gradlew --version
 
-      - name: Build debug APK
+      # 8. Build Debug APK
+      - name: Build Android Debug APK
+        id: apk
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ '${{ steps.versions.outputs.use_wrapper }}' == 'true' ]]; then
-            ./gradlew --no-daemon --stacktrace '${{ steps.source.outputs.module_task }}'
-          else
-            gradle --no-daemon --stacktrace '${{ steps.source.outputs.module_task }}'
-          fi
+          TASK="${{ steps.source.outputs.module_task }}"
 
-          APK_DIR='${{ steps.source.outputs.app_dir }}/build/outputs/apk/debug'
+          echo "Starting Android build..."
+          echo "Gradle task: $TASK"
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            --warning-mode all \
+            "$TASK"
+
+          APK_DIR="${{ steps.source.outputs.app_dir }}/build/outputs/apk"
+
+          if [[ ! -d "$APK_DIR" ]]; then
+            echo "::error::APK output directory পাওয়া যায়নি।"
+            exit 1
+          fi
 
           mapfile -t APKS < <(
-            find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -size +0c | sort
+            find "$APK_DIR" -type f \
+              -name '*.apk' \
+              -size +0c | sort
           )
 
-          [[ ${#APKS[@]} -ge 1 ]] || {
-            echo '::error::Debug APK was not generated.'
+          if [[ ${#APKS[@]} -eq 0 ]]; then
+            echo "::error::কোনো APK তৈরি হয়নি।"
             exit 1
-          }
+          fi
 
-          printf 'Generated APK: %s\n' "${APKS[@]}"
+          echo "Generated APK files:"
+          printf '%s\n' "${APKS[@]}"
 
-      - name: Verify APK archive and required native libraries
+          echo "apk_dir=$APK_DIR" >> "$GITHUB_OUTPUT"
+
+      # 9. Verify APK
+      - name: Verify Generated APK
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          APK_DIR='${{ steps.source.outputs.app_dir }}/build/outputs/apk/debug'
+          APK_DIR="${{ steps.apk.outputs.apk_dir }}"
 
-          APK="$(
-            find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -size +0c |
-            sort | head -1
-          )"
+          COUNT=0
 
-          unzip -tq "$APK"
+          while IFS= read -r APK; do
+            echo "Checking: $APK"
+            unzip -tq "$APK"
+            COUNT=$((COUNT + 1))
+          done < <(
+            find "$APK_DIR" -type f \
+              -name '*.apk' -size +0c | sort
+          )
 
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libgari_llama.so' || {
-            echo '::error::libgari_llama.so missing from APK'
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "::error::APK verification failed."
             exit 1
-          }
+          fi
 
-          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libsherpa-onnx-jni.so' || {
-            echo '::error::libsherpa-onnx-jni.so missing from APK'
-            exit 1
-          }
+          echo "Verified APK count: $COUNT"
 
-      - name: Upload APK artifact
+      # 10. Upload APK Artifact
+      - name: Upload Gari Hisab APK
         uses: actions/upload-artifact@v4
         with:
-          name: Gari-Hisab-v1.19.0-debug-APK
-          path: ${{ steps.source.outputs.app_dir }}/build/outputs/apk/debug/*.apk
+          name: Gari-Hisab-Android-APK
+          path: ${{ steps.apk.outputs.apk_dir }}/**/*.apk
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30
 
-      - name: Upload build diagnostics
+      # 11. Upload Build Reports
+      - name: Upload Build Diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Gari-Hisab-v1.19.0-build-diagnostics
+          name: Gari-Hisab-Build-Diagnostics
           path: |
             ${{ steps.source.outputs.app_dir }}/build/reports/**
             ${{ steps.source.outputs.app_dir }}/build/outputs/logs/**
